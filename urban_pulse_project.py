@@ -1132,14 +1132,11 @@ print(resolution_duration_percentiles())
 
 """
 
-def median_resolution_by_complaint(year=None, borough=None, agency=None, min_count=10):
+def resolution_duration_percentiles(year=None, borough=None, agency=None):
     query = """
-        SELECT
-            complaint_type,
-            resolution_duration_hours
+        SELECT resolution_duration_hours
         FROM urban_pulse_db.service_requests
-        WHERE complaint_type IS NOT NULL
-          AND resolution_duration_hours IS NOT NULL
+        WHERE resolution_duration_hours IS NOT NULL
           AND resolution_duration_hours >= 0
           AND (flag_negative_duration IS NULL OR flag_negative_duration = FALSE)
           AND (flag_implausible_long_duration IS NULL OR flag_implausible_long_duration = FALSE)
@@ -1147,14 +1144,12 @@ def median_resolution_by_complaint(year=None, borough=None, agency=None, min_cou
           AND (%s IS NULL OR borough = %s)
           AND (%s IS NULL OR agency = %s);
     """
-    params = (year, year, borough, borough, agency, agency)
-    df = run_query(query, params)
-
-    # Convert string/object values to numeric floats
-    df["resolution_duration_hours"] = pd.to_numeric(
-        df["resolution_duration_hours"], errors="coerce"
-    )
-    df = df.dropna(subset=["resolution_duration_hours"])
+    df_valid = run_query(query, (year, year, borough, borough, agency, agency))
+    
+    # Convert Decimal/object values to numeric floats before describe() and round()
+    s = pd.to_numeric(df_valid["resolution_duration_hours"], errors="coerce").dropna()
+    
+    return s.describe(percentiles=[0.25, 0.5, 0.75, 0.90, 0.95]).round(2)
 
     summary = (
         df.groupby("complaint_type")["resolution_duration_hours"]
