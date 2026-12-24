@@ -758,6 +758,7 @@ plt.show()
 import pymysql
 import streamlit as st
 
+
 @st.cache_resource
 def get_connection():
     return pymysql.connect(
@@ -769,6 +770,21 @@ def get_connection():
         ssl={"ssl": True},
         connect_timeout=15,
     )
+
+
+def run_query(sql, params=None):
+    conn = get_connection()
+    try:
+        conn.ping()
+    except Exception:
+        st.cache_resource.clear()
+        conn = get_connection()
+
+    with conn.cursor() as cursor:
+        cursor.execute(sql, params)
+        rows = cursor.fetchall()
+        cols = [desc[0] for desc in cursor.description]
+    return pd.DataFrame(rows, columns=cols)
 
 import time
 import numpy as np
