@@ -841,11 +841,11 @@ st.dataframe(df)
 
 import pymysql
 import pandas as pd
-from google.colab import userdata
+#from google.colab import userdata
 
 # 2. Helper function for parameterized queries
-def run_query(sql, params=None):
-    return pd.read_sql(sql, connection, params=params)
+#def run_query(sql, params=None):
+    #return pd.read_sql(sql, connection, params=params)
 
 """Top 10 complaint categories by count.
 
@@ -944,10 +944,10 @@ st.dataframe(df_borough)
 
 """code for Monthly request trend"""
 
-def run_query(sql, params=None):
-    global connection
-    connection.ping(reconnect=True)
-    return pd.read_sql(sql, connection, params=params)
+#def run_query(sql, params=None):
+    #global connection
+    #connection.ping(reconnect=True)
+    #return pd.read_sql(sql, connection, params=params)
 
 def monthly_request_trend(year=None, borough=None, agency=None):
     query = """
