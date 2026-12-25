@@ -1,4 +1,4 @@
-Python
+
 import pandas as pd
 import streamlit as st
 from utils.db import run_query
