@@ -7,3 +7,4 @@ scipy
 pymysql
 openpyxl
 mysql-connector-python
+streamlit==1.44.0
