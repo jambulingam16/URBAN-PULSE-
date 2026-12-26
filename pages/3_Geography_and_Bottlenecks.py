@@ -1,254 +1,219 @@
-import pandas as pd
 import streamlit as st
+import pandas as pd
+import altair as alt
 from utils.db import run_query
 
-st.set_page_config(page_title="Geography & Bottlenecks", layout="wide")
-st.title("🗺️ Geography and Service Bottlenecks")
+st.set_page_config(page_title="Geography & Bottlenecks", page_icon="🗺️", layout="wide")
 
-TABLE = "urban_pulse_db.service_requests"
-
-
-# ------------------------------------------------------------------
-# Query Helper
-# ------------------------------------------------------------------
-def _build_where(
-    year=None, borough=None, agency=None, complaint_type=None, closed_only=False
-):
-  clauses = []
-  params = []
-  if closed_only:
-    clauses.extend([
-        "closed_date IS NOT NULL",
-        "created_date IS NOT NULL",
-        "closed_date >= created_date",
-    ])
-  if year and year != "All":
-    clauses.append("YEAR(created_date) = %s")
-    params.append(int(year))
-  if borough and borough != "All":
-    clauses.append("borough = %s")
-    params.append(borough)
-  if agency and agency != "All":
-    clauses.append("agency = %s")
-    params.append(agency)
-  if complaint_type and complaint_type != "All":
-    clauses.append("complaint_type = %s")
-    params.append(complaint_type)
-  where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-  return where_sql, tuple(params)
+TABLE_NAME = "urban_pulse_db.service_requests"
 
 
-# ------------------------------------------------------------------
-# The 3 Required Analysis Functions
-# ------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Helper to build dynamic WHERE clauses matching your TiDB schema
+# ---------------------------------------------------------------------------
+def build_filters(year=None, borough=None, agency=None, complaint_type=None):
+    clauses = ["1=1"]
+    params = []
+
+    if year and year != "All":
+        clauses.append("created_year = %s")
+        params.append(int(year))
+    if borough and borough != "All":
+        clauses.append("borough = %s")
+        params.append(borough)
+    if agency:
+        clauses.append("UPPER(agency) LIKE %s")
+        params.append(f"%{agency.strip().upper()}%")
+    if complaint_type:
+        clauses.append("UPPER(complaint_type) LIKE %s")
+        params.append(f"%{complaint_type.strip().upper()}%")
+
+    return " AND ".join(clauses), tuple(params)
+
+
+# ---------------------------------------------------------------------------
+# Cached Database Queries
+# ---------------------------------------------------------------------------
 @st.cache_data(ttl=300)
-def geographic_complaint_concentration(
-    year=None, agency=None, complaint_type=None, min_requests=50
-):
-  where_sql, params = _build_where(
-      year=year, agency=agency, complaint_type=complaint_type
-  )
-  query = f"""
-        SELECT
-            borough,
-            incident_zip,
-            COUNT(*) AS request_count
-        FROM {TABLE}
-        {where_sql}
-        GROUP BY borough, incident_zip
-        HAVING COUNT(*) >= %s
-        ORDER BY request_count DESC
-    """
-  return run_query(query, params + (int(min_requests),))
+def get_filter_options():
+    years_df = run_query(
+        f"SELECT DISTINCT created_year FROM {TABLE_NAME} WHERE created_year IS NOT NULL ORDER BY created_year DESC"
+    )
+    boroughs_df = run_query(
+        f"SELECT DISTINCT borough FROM {TABLE_NAME} WHERE borough IS NOT NULL AND borough != '' ORDER BY borough"
+    )
+    return (
+        ["All"] + years_df["created_year"].astype(int).astype(str).tolist(),
+        ["All"] + boroughs_df["borough"].tolist(),
+    )
 
 
 @st.cache_data(ttl=300)
-def closure_rate_comparison(
-    group_by="agency", year=None, borough=None, agency=None, min_requests=10
-):
-  allowed_groups = {"agency", "borough", "complaint_type"}
-  if group_by not in allowed_groups:
-    group_by = "agency"
-
-  where_sql, params = _build_where(year=year, borough=borough, agency=agency)
-  query = f"""
-        SELECT
-            {group_by} AS group_label,
-            COUNT(*) AS total_requests,
-            SUM(CASE WHEN closed_date IS NOT NULL THEN 1 ELSE 0 END) AS closed_requests,
-            ROUND(
-                (SUM(CASE WHEN closed_date IS NOT NULL THEN 1 ELSE 0 END) * 100.0) / COUNT(*),
-                2
-            ) AS closure_rate_pct
-        FROM {TABLE}
-        {where_sql}
-        GROUP BY {group_by}
-        HAVING COUNT(*) >= %s
-        ORDER BY closure_rate_pct ASC
-    """
-  return run_query(query, params + (int(min_requests),))
-
-
-@st.cache_data(ttl=300)
-def high_volume_long_duration_categories(
+def geographic_complaint_concentration(
     year=None,
     borough=None,
     agency=None,
-    min_count=10,
-    volume_quantile=0.5,
-    duration_quantile=0.5,
+    complaint_type=None,
+    min_requests=50,
+    group_by_coords=False,
 ):
-  where_sql, params = _build_where(
-      year=year, borough=borough, agency=agency, closed_only=True
-  )
-  query = f"""
-        SELECT
-            complaint_type,
-            TIMESTAMPDIFF(SECOND, created_date, closed_date) / 3600.0 AS resolution_hours
-        FROM {TABLE}
-        {where_sql}
+    where_sql, params = build_filters(year, borough, agency, complaint_type)
+
+    if group_by_coords:
+        query = f"""
+            SELECT
+                borough,
+                ROUND(latitude, 2) AS latitude,
+                ROUND(longitude, 2) AS longitude,
+                COUNT(*) AS request_count,
+                SUM(CASE WHEN LOWER(status) NOT IN ('closed', 'resolved') THEN 1 ELSE 0 END) AS open_requests,
+                ROUND(AVG(CAST(NULLIF(resolution_duration_hours, '') AS DECIMAL(12, 2))), 2) AS avg_resolution_hours
+            FROM {TABLE_NAME}
+            WHERE {where_sql}
+              AND borough IS NOT NULL AND borough != ''
+              AND latitude IS NOT NULL AND longitude IS NOT NULL
+            GROUP BY borough, ROUND(latitude, 2), ROUND(longitude, 2)
+            HAVING COUNT(*) >= %s
+            ORDER BY request_count DESC
+            LIMIT 500
+        """
+    else:
+        query = f"""
+            SELECT
+                borough,
+                COUNT(*) AS request_count,
+                SUM(CASE WHEN LOWER(status) NOT IN ('closed', 'resolved') THEN 1 ELSE 0 END) AS open_requests,
+                ROUND(AVG(CAST(NULLIF(resolution_duration_hours, '') AS DECIMAL(12, 2))), 2) AS avg_resolution_hours
+            FROM {TABLE_NAME}
+            WHERE {where_sql}
+              AND borough IS NOT NULL AND borough != ''
+            GROUP BY borough
+            HAVING COUNT(*) >= %s
+            ORDER BY request_count DESC
+        """
+
+    return run_query(query, params + (int(min_requests),))
+
+
+@st.cache_data(ttl=300)
+def map_sample_points(year=None, borough=None, agency=None, complaint_type=None, limit=3000):
+    where_sql, params = build_filters(year, borough, agency, complaint_type)
+    query = f"""
+        SELECT latitude, longitude, borough, complaint_type
+        FROM {TABLE_NAME}
+        WHERE {where_sql}
+          AND latitude IS NOT NULL
+          AND longitude IS NOT NULL
+        LIMIT %s
     """
-  df = run_query(query, params)
-  if df.empty:
-    return pd.DataFrame(), None, None
-
-  df["resolution_hours"] = pd.to_numeric(
-      df["resolution_hours"], errors="coerce"
-  )
-  df = df.dropna(subset=["resolution_hours"])
-
-  grouped = (
-      df.groupby("complaint_type")["resolution_hours"]
-      .agg(request_count="count", median_hours="median", mean_hours="mean")
-      .reset_index()
-  )
-  grouped = grouped[grouped["request_count"] >= int(min_count)]
-  if grouped.empty:
-    return pd.DataFrame(), None, None
-
-  vol_thresh = grouped["request_count"].quantile(volume_quantile)
-  dur_thresh = grouped["median_hours"].quantile(duration_quantile)
-
-  bottlenecks = grouped[
-      (grouped["request_count"] >= vol_thresh)
-      & (grouped["median_hours"] >= dur_thresh)
-  ].copy()
-  bottlenecks["median_hours"] = bottlenecks["median_hours"].round(2)
-  bottlenecks["mean_hours"] = bottlenecks["mean_hours"].round(2)
-  return (
-      bottlenecks.sort_values(
-          ["request_count", "median_hours"], ascending=[False, False]
-      ),
-      round(vol_thresh, 1),
-      round(dur_thresh, 2),
-  )
+    return run_query(query, params + (int(limit),))
 
 
-# ------------------------------------------------------------------
+@st.cache_data(ttl=300)
+def resolution_bottlenecks(year=None, borough=None, agency=None, complaint_type=None):
+    where_sql, params = build_filters(year, borough, agency, complaint_type)
+    query = f"""
+        SELECT
+            CASE
+                WHEN CAST(NULLIF(resolution_duration_hours, '') AS DECIMAL(12, 2)) < 24 THEN '< 1 day'
+                WHEN CAST(NULLIF(resolution_duration_hours, '') AS DECIMAL(12, 2)) < 72 THEN '1–3 days'
+                WHEN CAST(NULLIF(resolution_duration_hours, '') AS DECIMAL(12, 2)) < 168 THEN '3–7 days'
+                ELSE '> 7 days'
+            END AS resolution_bucket,
+            COUNT(*) AS request_count
+        FROM {TABLE_NAME}
+        WHERE {where_sql}
+          AND resolution_duration_hours IS NOT NULL
+          AND resolution_duration_hours != ''
+        GROUP BY resolution_bucket
+        ORDER BY request_count DESC
+    """
+    return run_query(query, params)
+
+
+# ---------------------------------------------------------------------------
 # Sidebar Filters
-# ------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 st.sidebar.header("Filters")
-selected_year = st.sidebar.selectbox("Year", ["All", 2024, 2025, 2026])
-selected_borough = st.sidebar.selectbox(
-    "Borough",
-    ["All", "BROOKLYN", "QUEENS", "MANHATTAN", "BRONX", "STATEN ISLAND"],
-)
-selected_agency = st.sidebar.text_input("Agency (optional, e.g. NYPD, HPD)")
-selected_complaint = st.sidebar.text_input("Complaint Type (optional)")
+year_options, borough_options = get_filter_options()
 
-year_arg = None if selected_year == "All" else selected_year
+selected_year = st.sidebar.selectbox("Year", year_options, index=0)
+selected_borough = st.sidebar.selectbox("Borough", borough_options, index=0)
+agency_input = st.sidebar.text_input("Agency (optional, e.g. NYPD, HPD)", value="")
+complaint_input = st.sidebar.text_input("Complaint Type (optional)", value="")
+
+year_arg = None if selected_year == "All" else int(selected_year)
 borough_arg = None if selected_borough == "All" else selected_borough
-agency_arg = selected_agency.strip() if selected_agency.strip() else None
-complaint_arg = (
-    selected_complaint.strip() if selected_complaint.strip() else None
-)
+agency_arg = agency_input.strip() or None
+complaint_arg = complaint_input.strip() or None
 
-# ------------------------------------------------------------------
-# UI Layout
-# ------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Page Header & Controls
+# ---------------------------------------------------------------------------
+st.title("🗺️ Geography and Service Bottlenecks")
+
 st.subheader("1. Geographic Complaint Concentration")
-min_geo = st.slider(
-    "Minimum requests per Borough / ZIP",
-    min_value=10,
-    max_value=500,
-    value=50,
-    step=10,
-)
+
+col_ctrl1, col_ctrl2 = st.columns([1, 2])
+with col_ctrl1:
+    granularity = st.radio(
+        "Group by",
+        ["Borough", "Borough + Lat/Lon Grid (~1 km)"],
+        horizontal=True,
+    )
+with col_ctrl2:
+    min_requests = st.number_input(
+        "Minimum requests per area",
+        min_value=1,
+        max_value=50000,
+        value=50,
+        step=10,
+    )
+
+use_coords = granularity != "Borough"
+
 df_geo = geographic_complaint_concentration(
     year=year_arg,
+    borough=borough_arg,
     agency=agency_arg,
     complaint_type=complaint_arg,
-    min_requests=min_geo,
+    min_requests=min_requests,
+    group_by_coords=use_coords,
 )
-if not df_geo.empty:
-  borough_totals = (
-      df_geo.groupby("borough")["request_count"]
-      .sum()
-      .sort_values(ascending=False)
-  )
-  st.bar_chart(borough_totals)
-  with st.expander("View Top Borough & ZIP Combinations"):
-    st.dataframe(df_geo.head(50), use_container_width=True, hide_index=True)
+
+if df_geo.empty:
+    st.info("No records match the current filters and minimum request threshold.")
 else:
-  st.info("No geographic groups meet the selected filters.")
+    if use_coords:
+        st.map(df_geo.dropna(subset=["latitude", "longitude"]), latitude="latitude", longitude="longitude")
+    else:
+        chart = (
+            alt.Chart(df_geo)
+            .mark_bar()
+            .encode(
+                x=alt.X("request_count:Q", title="Request Count"),
+                y=alt.Y("borough:N", sort="-x", title="Borough"),
+                tooltip=["borough", "request_count", "open_requests", "avg_resolution_hours"],
+            )
+            .properties(height=320)
+        )
+        st.altair_chart(chart, use_container_width=True)
 
-st.subheader("2. Closure Rate Comparison")
-col_g1, col_g2 = st.columns([2, 1])
-with col_g1:
-  group_choice = st.selectbox(
-      "Group closure rate by", ["agency", "borough", "complaint_type"]
-  )
-with col_g2:
-  min_close = st.number_input(
-      "Min Requests", min_value=1, value=10, step=5, key="min_close"
-  )
+    st.dataframe(df_geo, use_container_width=True)
 
-df_close = closure_rate_comparison(
-    group_by=group_choice,
+# ---------------------------------------------------------------------------
+# Section 2: Resolution Bottlenecks
+# ---------------------------------------------------------------------------
+st.subheader("2. Resolution Time Buckets")
+df_buckets = resolution_bottlenecks(
     year=year_arg,
     borough=borough_arg,
     agency=agency_arg,
-    min_requests=min_close,
+    complaint_type=complaint_arg,
 )
-if not df_close.empty:
-  st.bar_chart(
-      df_close.set_index("group_label")["closure_rate_pct"].head(20)
-  )
-  st.dataframe(df_close, use_container_width=True, hide_index=True)
-else:
-  st.info("No records found for closure rate comparison.")
 
-st.subheader("3. High-Volume, Long-Duration Bottlenecks")
-c1, c2, c3 = st.columns(3)
-with c1:
-  min_b_count = st.number_input(
-      "Min Count", min_value=1, value=10, step=5, key="min_b_count"
-  )
-with c2:
-  vol_q = st.slider("Volume Quantile Threshold", 0.1, 0.9, 0.5, 0.1)
-with c3:
-  dur_q = st.slider("Duration Quantile Threshold", 0.1, 0.9, 0.5, 0.1)
-
-df_bottlenecks, vol_thresh, dur_thresh = high_volume_long_duration_categories(
-    year=year_arg,
-    borough=borough_arg,
-    agency=agency_arg,
-    min_count=min_b_count,
-    volume_quantile=vol_q,
-    duration_quantile=dur_q,
-)
-if not df_bottlenecks.empty:
-  st.caption(
-      f"Showing complaint types with **≥ {vol_thresh} requests** and "
-      f"**≥ {dur_thresh} hrs median resolution**."
-  )
-  st.scatter_chart(
-      df_bottlenecks,
-      x="request_count",
-      y="median_hours",
-      size="request_count",
-      color="complaint_type",
-  )
-  st.dataframe(df_bottlenecks, use_container_width=True, hide_index=True)
+if df_buckets.empty:
+    st.info("No resolution duration data available for the current filters.")
 else:
-  st.info("No complaint categories exceed both thresholds.")
+    st.dataframe(df_buckets, use_container_width=True)
